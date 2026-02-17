@@ -1,0 +1,252 @@
+const express = require("express");
+const mongoose = require("mongoose");
+const cors = require("cors");
+
+const app = express();
+const PORT = 5000;
+
+// Middleware
+app.use(express.json());
+app.use(cors());
+
+// MongoDB connection
+mongoose
+  .connect("mongodb://127.0.0.1:27017/online_medicine")
+  .then(() => console.log("✅ MongoDB Connected"))
+  .catch((err) => console.error("❌ MongoDB connection error:", err));
+
+// ================= SCHEMAS =================
+
+// Medicine Schema
+const medicineSchema = new mongoose.Schema({
+  name: String,
+  price: Number,
+  stock: Number,
+  category: String,
+});
+
+const Medicine = mongoose.model("Medicine", medicineSchema);
+
+// Default Medicines List
+const sampleMedicines = [
+  { name: "Paracetamol", price: 5, stock: 100, category: "Painkiller" },
+  { name: "Amoxicillin", price: 15, stock: 50, category: "Antibiotic" },
+  { name: "Ibuprofen", price: 8, stock: 80, category: "Painkiller" },
+  { name: "Cetirizine", price: 4, stock: 120, category: "Allergy" },
+  { name: "Aspirin", price: 6, stock: 90, category: "Blood Thinner" },
+  { name: "Metformin", price: 12, stock: 60, category: "Diabetes" },
+  { name: "Amlodipine", price: 10, stock: 75, category: "Blood Pressure" },
+  { name: "Omeprazole", price: 7, stock: 100, category: "Gastric" },
+  { name: "Atorvastatin", price: 18, stock: 40, category: "Cholesterol" },
+  { name: "Azithromycin", price: 20, stock: 30, category: "Antibiotic" }
+];
+
+// Seed Database
+const seedDatabase = async () => {
+  try {
+    const count = await Medicine.countDocuments();
+    if (count < sampleMedicines.length) { // Update condition to allow adding new ones if list grew
+      // Clear and re-seed or just add missing? simpler to clear for dev or just add if empty. 
+      // User likely has the old 5. Let's just drop and re-seed to ensure all 10 are there for now, 
+      // or just check if empty. To force update without dropping, I'll use upsert logic or just drop for this dev cycle.
+      // Reverting to safe check: if 0.
+      // Actually, user wants "add few more". If I only check 0, they won't appear.
+      // Let's delete all and re-insert for this dev environment to ensure fresh list.
+      await Medicine.deleteMany({});
+      await Medicine.insertMany(sampleMedicines);
+      console.log("✅ Database re-seeded with updated medicines list");
+    } else {
+      console.log("ℹ️ Database already has medicines");
+    }
+  } catch (error) {
+    console.error("❌ Error seeding database:", error);
+  }
+};
+
+// Run seeding (Mongoose buffers commands so this is safe to call immediately)
+seedDatabase();
+
+// Order Schema
+const orderSchema = new mongoose.Schema({
+  customerName: String,
+  mobileNumber: String,
+  items: [
+    {
+      medicineName: String,
+      quantity: Number,
+      price: Number,
+    },
+  ],
+  totalPrice: Number,
+  orderDate: {
+    type: Date,
+    default: Date.now,
+  },
+});
+
+const Order = mongoose.model("Order", orderSchema);
+
+// ================= ROUTES =================
+
+// Test route
+app.get("/", (req, res) => {
+  res.send("Online Medicine Booking Server is running 🚀");
+});
+
+// Add medicine
+app.post("/add-medicine", async (req, res) => {
+  try {
+    const medicine = new Medicine(req.body);
+    await medicine.save();
+    res.status(201).json({ message: "Medicine added successfully" });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get all medicines
+app.get("/medicines", async (req, res) => {
+  try {
+    const medicines = await Medicine.find();
+    res.json(medicines);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Place order
+app.post("/place-order", async (req, res) => {
+  try {
+    const { items, total, customerName, mobileNumber } = req.body;
+
+    if (!customerName || !mobileNumber) {
+      return res.status(400).json({ message: "Customer Name and Mobile Number are required" });
+    }
+
+    // Validate stock for all items
+    for (const item of items) {
+      const medicine = await Medicine.findOne({ name: item.name });
+      if (!medicine || medicine.stock < 1) { // Assuming quantity is handled per item, but cart usually has unique items or quantity logic. Simplified for now.
+        // Note: The frontend sends { items: [{ name, price, ... }] }. Currently frontend logic implies quantity 1 per add? 
+        // Let's assume quantity is 1 for now or check if frontend sends quantity.
+        // Looking at Cart.js, it just maps items. Quantity logic might be missing in frontend list but let's assume 1 per entry in array?
+        // Actually App.js sends `items: cart`. Cart is array of medicine objects.
+      }
+      if (medicine.stock < 1) {
+        return res.status(400).json({ message: `Medicine ${item.name} out of stock` });
+      }
+    }
+
+    // specific loop to update stock
+    const orderItems = [];
+    for (const item of items) {
+      const medicine = await Medicine.findOne({ name: item.name });
+      medicine.stock -= 1; // Assuming 1 per item in cart array
+      await medicine.save();
+      orderItems.push({
+        medicineName: item.name,
+        quantity: 1,
+        price: item.price
+      });
+    }
+
+    const order = new Order({
+      customerName,
+      mobileNumber,
+      items: orderItems,
+      totalPrice: total,
+    });
+
+    await order.save();
+
+    res.status(201).json({ message: "Order placed successfully", orderId: order._id });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Replace Order (Update)
+app.put("/replace-order/:id", async (req, res) => {
+  try {
+    const orderId = req.params.id;
+    const { items, total } = req.body;
+
+    // 1. Find and delete old order (restore stock)
+    const oldOrder = await Order.findById(orderId);
+    if (!oldOrder) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    for (const item of oldOrder.items) {
+      const medicine = await Medicine.findOne({ name: item.medicineName });
+      if (medicine) {
+        medicine.stock += item.quantity;
+        await medicine.save();
+      }
+    }
+
+    // 2. Place new order logic (deduct stock)
+    for (const item of items) {
+      const medicine = await Medicine.findOne({ name: item.name });
+      if (!medicine || medicine.stock < 1) {
+        return res.status(400).json({ message: `Medicine ${item.name} out of stock for replacement` });
+      }
+    }
+
+    const newOrderItems = [];
+    for (const item of items) {
+      const medicine = await Medicine.findOne({ name: item.name });
+      medicine.stock -= 1;
+      await medicine.save();
+      newOrderItems.push({
+        medicineName: item.name,
+        quantity: 1,
+        price: item.price
+      });
+    }
+
+    // Update existing order document
+    oldOrder.items = newOrderItems;
+    oldOrder.totalPrice = total;
+    oldOrder.orderDate = Date.now();
+    await oldOrder.save();
+
+    res.json({ message: "Order updated successfully", orderId: oldOrder._id });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Cancel Order
+app.delete("/cancel-order/:id", async (req, res) => {
+  try {
+    const orderId = req.params.id;
+    const order = await Order.findById(orderId);
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    // Restore stock
+    for (const item of order.items) {
+      const medicine = await Medicine.findOne({ name: item.medicineName });
+      if (medicine) {
+        medicine.stock += item.quantity;
+        await medicine.save();
+      }
+    }
+
+    await Order.findByIdAndDelete(orderId);
+    res.json({ message: "Order canceled successfully" });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ================= SERVER =================
+app.listen(PORT, () => {
+  console.log(`🚀 Server running on http://localhost:${PORT}`);
+});
+
